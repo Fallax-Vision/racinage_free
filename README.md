@@ -2,7 +2,7 @@
 
 Racinage Free is the open-source Windows portable edition of Racinage for the Lite Free plan. It runs locally on one Windows device and stores family data under `%LOCALAPPDATA%\Racinage Free`. The optional Plugins tab connects only to the signed public Racinage plugin catalog and hosted purchase pages; it does not connect the local family database to the hosted Racinage database.
 
-The source tree is now `v0.19.0`. It adds a sync center for opt-in connected messaging. The latest published download is still `v0.18.0`, an unsigned executable that may trigger a Windows SmartScreen warning.
+Version `v0.19.0` adds a sync center for opt-in connected messaging. The Windows executable is unsigned, so SmartScreen may show an unknown publisher warning. Check the file against the SHA-256 below before running it.
 
 ![Finance Manager running fully offline in Racinage Free](docs/images/racinage-free-finance-manager.png)
 
@@ -24,9 +24,9 @@ The queue follows the connected account. Disconnecting keeps unsent items encryp
 
 ## Download
 
-- Latest release: [`RacinageFree-v0.18.0.exe`](https://github.com/Fallax-Vision/racinage_free/releases/download/racinage-free-v0.18.0/RacinageFree-v0.18.0.exe) (unsigned)
-- Version: `racinage-free-v0.18.0`
-- SHA-256: `e23300f03382139c5d43684943a69369257b53e82ebf61c9e8a9f47bc1f8c761` (also in the release's `checksums.txt`)
+- Latest release: [`RacinageFree-v0.19.0.exe`](https://github.com/Fallax-Vision/racinage_free/releases/download/racinage-free-v0.19.0/RacinageFree-v0.19.0.exe) (unsigned)
+- Version: `racinage-free-v0.19.0`
+- SHA-256: `15e97806deb71d082853cf7e3602dd23c615cd7b8f8ae99da9b84dbeda4853cb` ([checksums.txt](https://github.com/Fallax-Vision/racinage_free/releases/download/racinage-free-v0.19.0/checksums.txt))
 
 ## What Is Included
 
@@ -86,7 +86,7 @@ Tree checks (golden markup against the hosted PHP renderer, the local tree endpo
 powershell -ExecutionPolicy Bypass -File desktop\RacinageFree\tests\family-tree\run-family-tree-checks.ps1
 ```
 
-Development builds are intentionally unsigned and are not release artifacts. Signed public builds require the protected `RACINAGE_WINDOWS_SIGNTOOL` plus a signing certificate path or thumbprint; the build verifies signatures on both the native host and bootstrapper. Until that is configured, the owner publishes the verified development build as an unsigned GitHub release asset.
+Development builds are unsigned. For v0.19.0, the owner approved publishing the verified development executable under the release filename. Signed public builds require the protected `RACINAGE_WINDOWS_SIGNTOOL` plus a signing certificate path or thumbprint. The build verifies signatures on both the native host and bootstrapper.
 
 ## Local Data
 
