@@ -87,7 +87,7 @@ namespace RacinageFreeDesktop {
   }
 
   internal static class PortablePaths {
-    internal const string Version = "0.18.0";
+    internal const string Version = "0.19.0";
     internal const string AppName = "Racinage Free";
     internal const string PricingUrl = "https://racinage.com/pricing";
     internal const string PluginCatalogUrl = "https://plugins.racinage.com/api/catalog";
@@ -395,7 +395,7 @@ namespace RacinageFreeDesktop {
         SetStatus(Color.FromArgb(185, 51, 51), "Error");
         return;
       }
-      SetStatus(Color.FromArgb(19, 151, 47), "Synced");
+      SetStatus(Color.FromArgb(19, 151, 47), "Local");
     }
 
     private void ShareInboxChanged(object sender, FileSystemEventArgs args) {
@@ -433,7 +433,7 @@ namespace RacinageFreeDesktop {
       string message =
         "Mode: Local Lite Free\r\n" +
         "Device status: active\r\n" +
-        "Server: racinage.com (upgrade links only)\r\n" +
+        "Connected messages: open Messages to review pending sends.\r\n" +
         "Local URL: " + server.BaseUrl + "\r\n" +
         "Local database: " + store.DatabasePath + "\r\n" +
         "Database protection: " + store.DatabaseProtectionNote + "\r\n" +
@@ -936,7 +936,8 @@ namespace RacinageFreeDesktop {
           context.Request.ContentLength64,
           context.Request.QueryString["conversation_id"] ?? "",
           context.Request.Headers["X-File-Name"] ?? "",
-          context.Request.ContentType ?? "application/octet-stream");
+          context.Request.ContentType ?? "application/octet-stream",
+          context.Request.Headers["X-Racinage-Context"] ?? "");
         WriteJson(context, json.Serialize(result), 201);
       } catch (Exception error) {
         Program.Log("Connected messaging local file queue failed: " + error.Message);

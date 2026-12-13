@@ -20,6 +20,9 @@ namespace RacinageFreeDesktop {
     private readonly JavaScriptSerializer json =
       new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
     private readonly AutoResetEvent wake = new AutoResetEvent(false);
+    private readonly object accountGate = new object();
+    private readonly object localGate = new object();
+    private volatile string contextKey = RandomToken(18);
     private Thread worker;
     private volatile bool running;
 
@@ -75,6 +78,27 @@ namespace RacinageFreeDesktop {
         db.Exec(
           "CREATE INDEX IF NOT EXISTS idx_connected_outbox_state " +
           "ON connected_outbox(status,id)");
+        db.Exec(@"
+-- Rerunnable SQLite migration for the local connected messaging cache only.
+-- Do not guess ownership of items left behind by a previously disconnected client.
+CREATE TABLE IF NOT EXISTS connected_outbox_owners (
+  long_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO connected_outbox_owners(long_id,user_id)
+  SELECT q.long_id,CASE WHEN a.state='connected' THEN a.user_id ELSE '' END
+  FROM connected_outbox q CROSS JOIN connected_account a
+  WHERE a.id=1 AND q.status<>'sent';
+CREATE TRIGGER IF NOT EXISTS connected_outbox_owner AFTER INSERT ON connected_outbox
+BEGIN
+  INSERT INTO connected_outbox_owners(long_id,user_id)
+    VALUES(NEW.long_id,(SELECT user_id FROM connected_account WHERE id=1 AND state='connected' AND user_id<>''));
+END;
+CREATE VIEW IF NOT EXISTS connected_active_outbox AS
+  SELECT q.* FROM connected_outbox q
+  JOIN connected_outbox_owners o ON o.long_id=q.long_id
+  JOIN connected_account a ON a.id=1 AND a.user_id=o.user_id
+  WHERE a.state='connected' AND a.user_id<>'';");
       }
     }
 
@@ -114,29 +138,34 @@ namespace RacinageFreeDesktop {
           { "last_sync_utc", Value(state, "last_sync_utc") },
           { "last_error", Value(state, "last_error") },
           { "cached_conversations", ToLong(db.Scalar(
-            "SELECT COUNT(*) FROM connected_conversations")) },
+            "SELECT COUNT(*) FROM connected_conversations WHERE EXISTS " +
+            "(SELECT 1 FROM connected_account WHERE state='connected' AND user_id<>'')")) },
           { "queued_items", ToLong(db.Scalar(
-            "SELECT COUNT(*) FROM connected_outbox WHERE status IN('queued','uploading')")) },
+            "SELECT COUNT(*) FROM connected_active_outbox WHERE status IN('queued','uploading','uploaded')")) },
           { "conflicts", ToLong(db.Scalar(
-            "SELECT COUNT(*) FROM connected_outbox WHERE status='conflict'")) }
+            "SELECT COUNT(*) FROM connected_active_outbox WHERE status='conflict'")) }
         };
       }
     }
 
     internal Dictionary<string, object> Action(Dictionary<string, object> request) {
       string action = GetString(request, "action");
-      if (action == "device_start") return StartAuthorization();
-      if (action == "device_poll") return PollAuthorization();
-      if (action == "disconnect") return Disconnect();
-      if (action == "sync") {
-        wake.Set();
-        return new Dictionary<string, object> {
-          { "ok", true },
-          { "message", "Sync queued." },
-          { "status", Status() }
-        };
+      if (action == "device_start" || action == "device_poll" || action == "disconnect") {
+        lock (accountGate) {
+          lock (localGate) {
+            CheckContext(GetString(request, "context"));
+            if (action == "disconnect") return Disconnect();
+            if (HasRefreshToken()) throw new InvalidOperationException(T("Already connected.", "Compte déjà connecté."));
+            return action == "device_start" ? StartAuthorization() : PollAuthorization();
+          }
+        }
       }
-      if (action == "queue_message") return QueueMessage(request);
+      lock (localGate) {
+        CheckContext(GetString(request, "context"));
+        if (action == "queue_message") return QueueMessage(request);
+        if (action == "retry" || action == "discard" || action == "sync" || action == "review")
+          return ReviewQueue(action, request);
+      }
       throw new InvalidOperationException("This connected messaging action is unavailable.");
     }
 
@@ -218,9 +247,10 @@ namespace RacinageFreeDesktop {
         throw ApiException(result);
       }
       SaveTokenPair(Parse(result.Body));
+      contextKey = RandomToken(18);
       using (SqliteDb db = Open()) {
         db.Execute(
-          "UPDATE connected_account SET state='connected',device_code_cipher=''," +
+          "UPDATE connected_account SET state='verifying',device_code_cipher=''," +
           "user_code='',verification_url='',device_expires_utc='',last_error='',updated_at=? " +
           "WHERE id=1",
           Now());
@@ -249,6 +279,7 @@ namespace RacinageFreeDesktop {
       }
       DeleteToken("connected-access.token");
       DeleteToken("connected-refresh.token");
+      contextKey = RandomToken(18);
       using (SqliteDb db = Open()) {
         db.Execute(
           "UPDATE connected_account SET state='disconnected',user_id=''," +
@@ -269,8 +300,10 @@ namespace RacinageFreeDesktop {
       long contentLength,
       string conversationLongId,
       string encodedName,
-      string mimeType
+      string mimeType,
+      string context
     ) {
+      CheckContext(context);
       RequireConversation(conversationLongId);
       if (contentLength < 1 || contentLength > 209715200L) {
         throw new InvalidDataException("The queued file size is not allowed.");
@@ -289,7 +322,8 @@ namespace RacinageFreeDesktop {
         contentLength,
         encryptedPath);
       try {
-        using (SqliteDb db = Open()) {
+        lock (localGate) using (SqliteDb db = Open()) {
+          CheckContext(context);
           db.Execute(
             "INSERT INTO connected_outbox(" +
             "long_id,conversation_long_id,item_kind,encrypted_file_path,file_name_cipher," +
@@ -333,42 +367,56 @@ namespace RacinageFreeDesktop {
       if (body == "" && files.Count == 0) {
         throw new InvalidDataException("Write a message or attach a file.");
       }
+      Guid requestId;
+      string longId = "com_" + (Guid.TryParseExact(GetString(request, "request_id"), "D", out requestId)
+        ? requestId.ToString("N") : RandomToken(18));
+      string payload = json.Serialize(new Dictionary<string, object> {
+        { "body", body },
+        { "root_message_id", GetString(request, "root_message_id") },
+        { "file_queue_ids", files.ToArray() }
+      });
       using (SqliteDb db = Open()) {
+        Dictionary<string, string> previous = db.QueryOne(
+          "SELECT conversation_long_id,payload_cipher FROM connected_active_outbox WHERE long_id=? AND item_kind='message'", longId);
+        if (previous != null) {
+          if (Value(previous, "conversation_long_id") != conversation || SafeDecrypt(Value(previous, "payload_cipher"), "") != payload)
+            throw new InvalidDataException(T("Message changed. Review before retrying.", "Message modifié. Vérifiez avant de réessayer."));
+          return ReviewQueue("review", request);
+        }
         foreach (string file in files) {
           Dictionary<string, string> row = db.QueryOne(
-            "SELECT conversation_long_id,status FROM connected_outbox " +
+            "SELECT conversation_long_id,status FROM connected_active_outbox " +
             "WHERE long_id=? AND item_kind='file' LIMIT 1",
             file);
-          if (row == null || Value(row, "conversation_long_id") != conversation) {
+          if (row == null || Value(row, "conversation_long_id") != conversation ||
+              Value(row, "status") == "sent" || Value(row, "status") == "discarded") {
             throw new InvalidDataException("A queued file is unavailable.");
           }
         }
-        Dictionary<string, object> payload = new Dictionary<string, object> {
-          { "body", body },
-          { "root_message_id", GetString(request, "root_message_id") },
-          { "file_queue_ids", files.ToArray() }
-        };
-        string longId = "com_" + RandomToken(18);
         db.Execute(
           "INSERT INTO connected_outbox(" +
           "long_id,conversation_long_id,item_kind,payload_cipher,status," +
           "created_at_utc,updated_at_utc)VALUES(?,?,'message',?,'queued',?,?)",
           longId,
           conversation,
-          vault.EncryptString(json.Serialize(payload)),
+          vault.EncryptString(payload),
           Now(),
           Now());
       }
       wake.Set();
-      return new Dictionary<string, object> {
+      Dictionary<string, object> queued = new Dictionary<string, object> {
         { "ok", true },
-        { "message", "Message encrypted and queued." },
-        { "status", Status() }
+        { "message", T("Message encrypted and queued.", "Message chiffré et mis en attente.") }
       };
+      // A refresh failure cannot turn a committed local save into a second send.
+      try { using (SqliteDb db = Open()) queued["html"] = QueuePanel(db, 0); }
+      catch { }
+      return queued;
     }
 
     private void WorkerLoop() {
       bool synchronize = true;
+      int delay = 5000;
       while (running) {
         try {
           if (!HasRefreshToken()) {
@@ -377,15 +425,18 @@ namespace RacinageFreeDesktop {
             continue;
           }
           if (synchronize) {
-            Synchronize();
+            lock (accountGate) {
+              if (HasRefreshToken()) Synchronize();
+            }
             synchronize = false;
+            delay = 5000;
           }
           bool eventSeen = ListenForEvents();
           synchronize = eventSeen || wake.WaitOne(0);
         } catch (Exception error) {
           Program.Log("Connected messaging sync error: " + error.Message);
           SetError(error.Message);
-          wake.WaitOne(5000);
+          delay = wake.WaitOne(delay) ? 5000 : Math.Min(delay * 2, 300000);
           synchronize = true;
         }
       }
@@ -409,13 +460,21 @@ namespace RacinageFreeDesktop {
         }
         return;
       }
-      using (SqliteDb db = Open()) {
-        db.Execute(
-          "UPDATE connected_account SET state='connected',user_id=?,quota_cipher=?," +
-          "last_error='',updated_at=? WHERE id=1",
-          GetString(account, "id"),
-          vault.EncryptString(json.Serialize(GetObject(account, "quota"))),
-          Now());
+      string owner = GetString(account, "id");
+      if (String.IsNullOrWhiteSpace(owner)) throw new InvalidDataException("Account not confirmed.");
+      lock (localGate) using (SqliteDb db = Open()) {
+        db.Exec("BEGIN IMMEDIATE");
+        try {
+          if (Convert.ToString(db.Scalar("SELECT user_id FROM connected_account WHERE id=1")) != owner) {
+            // These are replaceable server snapshots. The encrypted outbox remains account-owned.
+            db.Exec("DELETE FROM connected_messages; DELETE FROM connected_conversations");
+          }
+          db.Execute(
+            "UPDATE connected_account SET state='connected',user_id=?,quota_cipher=?," +
+            "last_error='',updated_at=? WHERE id=1",
+            owner, vault.EncryptString(json.Serialize(GetObject(account, "quota"))), Now());
+          db.Exec("COMMIT");
+        } catch { db.Exec("ROLLBACK"); throw; }
       }
       FlushOutbox();
       SynchronizeConversations();
@@ -430,7 +489,7 @@ namespace RacinageFreeDesktop {
     private void FlushOutbox() {
       using (SqliteDb db = Open()) {
         List<Dictionary<string, string> > rows = db.Query(
-          "SELECT * FROM connected_outbox WHERE status IN('queued','uploading','uploaded') " +
+          "SELECT * FROM connected_active_outbox WHERE status IN('queued','uploading') " +
           "ORDER BY id");
         foreach (Dictionary<string, string> row in rows) {
           if (Value(row, "item_kind") == "file") ProcessFile(db, row);
@@ -460,12 +519,14 @@ namespace RacinageFreeDesktop {
           Value(row, "long_id"),
           access);
         if (started.Status != 200 && started.Status != 201) {
-          MarkConflict(db, row, ApiError(started));
+          RejectOrRetry(db, row, started);
           return;
         }
         Dictionary<string, object> response = Parse(started.Body);
         uploadId = GetString(response, "upload_id");
         offset = GetLong(response, "offset");
+        if (String.IsNullOrWhiteSpace(uploadId) || offset < 0 || offset > ToLong(Value(row, "file_size")))
+          throw new InvalidDataException(T("Upload not confirmed.", "Envoi non confirmé."));
         db.Execute(
           "UPDATE connected_outbox SET upload_id=?,upload_offset=?,status='uploading'," +
           "updated_at_utc=? WHERE id=?",
@@ -499,6 +560,8 @@ namespace RacinageFreeDesktop {
           if (chunk.Status == 409) {
             Dictionary<string, object> conflict = Parse(chunk.Body);
             long expected = GetLong(conflict, "expected_offset");
+            if (!conflict.ContainsKey("expected_offset") || expected < 0 || expected > ToLong(Value(row, "file_size")))
+              throw new InvalidDataException(T("Upload not confirmed.", "Envoi non confirmé."));
             db.Execute(
               "UPDATE connected_outbox SET upload_offset=?,updated_at_utc=? WHERE id=?",
               expected,
@@ -507,10 +570,12 @@ namespace RacinageFreeDesktop {
             return;
           }
           if (chunk.Status != 200) {
-            MarkConflict(db, row, ApiError(chunk));
+            RejectOrRetry(db, row, chunk);
             return;
           }
-          offset = GetLong(Parse(chunk.Body), "offset");
+          if (GetLong(Parse(chunk.Body), "offset") != offset + read)
+            throw new InvalidDataException(T("Upload not confirmed.", "Envoi non confirmé."));
+          offset += read;
           db.Execute(
             "UPDATE connected_outbox SET upload_offset=?,updated_at_utc=? WHERE id=?",
             offset,
@@ -525,10 +590,12 @@ namespace RacinageFreeDesktop {
         Value(row, "long_id") + "-complete",
         EnsureAccessToken());
       if (completed.Status != 200) {
-        MarkConflict(db, row, ApiError(completed));
+        RejectOrRetry(db, row, completed);
         return;
       }
       Dictionary<string, object> complete = Parse(completed.Body);
+      if (String.IsNullOrWhiteSpace(GetString(complete, "attachment_id")))
+        throw new InvalidDataException(T("Upload not confirmed.", "Envoi non confirmé."));
       db.Execute(
         "UPDATE connected_outbox SET attachment_id=?,status='uploaded',error_code=''," +
         "updated_at_utc=? WHERE id=?",
@@ -544,10 +611,10 @@ namespace RacinageFreeDesktop {
       List<string> attachmentIds = new List<string>();
       foreach (string fileId in fileIds) {
         Dictionary<string, string> file = db.QueryOne(
-          "SELECT status,attachment_id,error_code,encrypted_file_path FROM connected_outbox " +
-          "WHERE long_id=? AND item_kind='file' LIMIT 1",
-          fileId);
-        if (file == null) {
+          "SELECT status,attachment_id,error_code,encrypted_file_path FROM connected_active_outbox " +
+          "WHERE long_id=? AND item_kind='file' AND conversation_long_id=? LIMIT 1",
+          fileId, Value(row, "conversation_long_id"));
+        if (file == null || Value(file, "status") == "discarded" || Value(file, "status") == "sent") {
           MarkConflict(db, row, "queued_file_unavailable");
           return;
         }
@@ -570,28 +637,47 @@ namespace RacinageFreeDesktop {
         request,
         Value(row, "long_id"),
         EnsureAccessToken());
+      if (!ConfirmMessage(db, row, sent)) return;
+      foreach (string fileId in fileIds) RemoveFinishedFile(db, fileId);
+    }
+
+    private bool ConfirmMessage(SqliteDb db, Dictionary<string, string> row, ApiResult sent) {
       if (sent.Status != 200 && sent.Status != 201) {
-        MarkConflict(db, row, ApiError(sent));
-        return;
+        RejectOrRetry(db, row, sent);
+        return false;
       }
-      db.Execute(
-        "UPDATE connected_outbox SET status='sent',error_code='',updated_at_utc=? " +
-        "WHERE id=?",
-        Now(),
-        ToLong(Value(row, "id")));
-      foreach (string fileId in fileIds) {
-        Dictionary<string, string> file = db.QueryOne(
-          "SELECT encrypted_file_path FROM connected_outbox WHERE long_id=? LIMIT 1",
-          fileId);
-        if (file != null) {
-          try { File.Delete(Value(file, "encrypted_file_path")); } catch { }
-          db.Execute(
-            "UPDATE connected_outbox SET status='sent',encrypted_file_path=''," +
-            "updated_at_utc=? WHERE long_id=?",
-            Now(),
-            fileId);
+      Dictionary<string, object> receipt = Parse(sent.Body);
+      if (String.IsNullOrWhiteSpace(GetString(receipt, "id")) || GetLong(receipt, "sequence") < 1 || receipt.ContainsKey("error"))
+        throw new InvalidDataException(T("Delivery not confirmed.", "Livraison non confirmée."));
+      db.Exec("BEGIN IMMEDIATE");
+      try {
+        List<string> ids = GetStrings(Parse(vault.DecryptString(Value(row, "payload_cipher"))), "file_queue_ids");
+        ids.Add(Value(row, "long_id"));
+        foreach (string id in ids) {
+          int count = db.Execute(
+            "UPDATE connected_outbox SET status='sent',error_code='',updated_at_utc=? " +
+            "WHERE long_id=? AND status IN('queued','uploaded') AND id IN (SELECT id FROM connected_active_outbox)",
+            Now(), id);
+          if (count != 1) throw new InvalidDataException(T("Queue changed.", "La file a changé."));
         }
-      }
+        db.Exec("COMMIT");
+        return true;
+      } catch { db.Exec("ROLLBACK"); throw; }
+    }
+
+    private static void RemoveFinishedFile(SqliteDb db, string fileId) {
+      string path = Convert.ToString(db.Scalar(
+        "SELECT encrypted_file_path FROM connected_active_outbox WHERE long_id=? AND status IN('sent','discarded') AND item_kind='file'", fileId));
+      string expected = Path.Combine(PortablePaths.MediaDir, "connected-outbox", fileId + ".rmsg");
+      if (Path.GetFileName(fileId) != fileId || path != expected) return;
+      try { File.Delete(path); } catch { return; }
+      db.Execute("UPDATE connected_outbox SET encrypted_file_path='' WHERE long_id=? AND status IN('sent','discarded')", fileId);
+    }
+
+    private void RejectOrRetry(SqliteDb db, Dictionary<string, string> row, ApiResult result) {
+      if (result.Status < 400 || result.Status >= 500 || result.Status == 401 || result.Status == 408 || result.Status == 429)
+        throw ApiException(result);
+      MarkConflict(db, row, ApiError(result));
     }
 
     private void SynchronizeConversations() {
@@ -688,6 +774,7 @@ namespace RacinageFreeDesktop {
     }
 
     private bool ListenForEvents() {
+      string streamContext = contextKey;
       string cursor = "";
       using (SqliteDb db = Open()) {
         cursor = Value(
@@ -719,8 +806,9 @@ namespace RacinageFreeDesktop {
       string nextCursor = "";
       using (result) {
         using (StreamReader reader = new StreamReader(result.Stream, Encoding.UTF8)) {
-          while (running) {
+          while (running && streamContext == contextKey) {
             string line = reader.ReadLine();
+            if (streamContext != contextKey) return true;
             if (line == null) break;
             if (line.StartsWith("id:", StringComparison.Ordinal)) {
               nextCursor = line.Substring(3).Trim();
@@ -742,7 +830,120 @@ namespace RacinageFreeDesktop {
       return seen;
     }
 
+    private static string T(string en, string fr) {
+      return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "fr" ? fr : en;
+    }
+
+    private void CheckContext(string key) {
+      if (key != contextKey) throw new InvalidOperationException(
+        T("The connection changed. Open Messages again.", "La connexion a changé. Rouvrez les messages."));
+    }
+
+    private Dictionary<string, object> ReviewQueue(string action, Dictionary<string, object> request) {
+      int page = Math.Max(0, GetInt(request, "page"));
+      string message = "";
+      using (SqliteDb db = Open()) {
+        if (action == "retry" || action == "discard") {
+          string id = GetString(request, "item");
+          bool discard = action == "discard";
+          string expected = "conflict";
+          if (discard && GetString(request, "expected") == "uploaded") {
+            expected = "uploaded";
+            // An uploaded file may belong to a message still awaiting its receipt.
+            foreach (var draft in db.Query("SELECT payload_cipher FROM connected_active_outbox " +
+              "WHERE item_kind='message' AND status IN ('queued','conflict')")) {
+              var data = Parse(vault.DecryptString(Value(draft, "payload_cipher")));
+              if (!data.ContainsKey("file_queue_ids") || GetStrings(data, "file_queue_ids").Contains(id))
+                throw new InvalidOperationException(T("A pending message still needs this file.", "Un message en attente utilise encore ce fichier."));
+            }
+          }
+          int changed = db.Execute(
+            "UPDATE connected_outbox SET status=?,error_code='',updated_at_utc=?," +
+            "payload_cipher=CASE WHEN CAST(? AS INTEGER)=1 THEN '' ELSE payload_cipher END," +
+            "file_name_cipher=CASE WHEN CAST(? AS INTEGER)=1 THEN '' ELSE file_name_cipher END " +
+            "WHERE long_id=? AND status=? AND id IN (SELECT id FROM connected_active_outbox)",
+            discard ? "discarded" : "queued", Now(), discard ? 1 : 0, discard ? 1 : 0, id, expected);
+          if (changed != 1) throw new InvalidOperationException(T("This item changed. Refresh the list.", "Cet élément a changé. Actualisez la liste."));
+          if (discard) {
+            RemoveFinishedFile(db, id);
+            message = T("Local copy discarded.", "Copie locale supprimée.");
+          }
+        }
+        if (action == "retry" || action == "sync") {
+          wake.Set();
+          message = T("Sync requested. Pending items stay here until confirmed.", "Synchronisation demandée. Les éléments restent ici jusqu’à confirmation.");
+        }
+        return new Dictionary<string, object> {
+          { "ok", true }, { "message", message }, { "html", QueuePanel(db, page) }
+        };
+      }
+    }
+
+    private static string QueueButton(string action, string text, string id, int page, string expected = "conflict") {
+      return "<button type='button' class='button ghost' style='min-height:44px' data-connected-action='" + action +
+        "' data-item='" + H(id) + "' data-page='" + page + "' data-expected='" + expected + "'>" + H(text) + "</button>";
+    }
+
+    private string QueuePanel(SqliteDb db, int page) {
+      const int size = 20;
+      string title = T("Sync center", "Centre de synchronisation");
+      Dictionary<string, string> counts = db.QueryOne(
+        "SELECT COUNT(*) AS total,SUM(status='conflict') AS conflicts FROM connected_active_outbox " +
+        "WHERE status IN ('queued','uploading','uploaded','conflict')");
+      long total = ToLong(Value(counts, "total")), conflicts = ToLong(Value(counts, "conflicts"));
+      page = (int)Math.Min(page, Math.Max(0, (total - 1) / size));
+      StringBuilder html = new StringBuilder();
+      html.Append("<div class='manage-card-head'><div><h2>" + title + "</h2><p>" +
+        (total - conflicts) + T(" pending", " en attente") + " · " + conflicts + T(" to review", " à vérifier") +
+        "</p></div>" + QueueButton("review", T("Refresh", "Actualiser"), "", page) + "</div>");
+      if (total == 0) {
+        html.Append("<p>" + T("No messages or files waiting to sync.", "Aucun message ni fichier en attente de synchronisation.") + "</p>");
+      }
+      foreach (Dictionary<string, string> row in db.Query(
+        "SELECT q.*,c.title_cipher FROM connected_active_outbox q " +
+        "LEFT JOIN connected_conversations c ON c.long_id=q.conversation_long_id " +
+        "WHERE q.status IN ('queued','uploading','uploaded','conflict') " +
+        "ORDER BY q.status='conflict' DESC,q.id LIMIT ? OFFSET ?", size, page * size)) {
+        string state = Value(row, "status");
+        bool file = Value(row, "item_kind") == "file";
+        string label = file ? T("File", "Fichier") : T("Message", "Message");
+        string preview = file ? SafeDecrypt(Value(row, "file_name_cipher"), "")
+          : GetString(SafeParse(SafeDecrypt(Value(row, "payload_cipher"), "{}")), "body");
+        if (preview.Length > 120) preview = preview.Substring(0, 120) + "…";
+        string conversation = SafeDecrypt(Value(row, "title_cipher"), "");
+        html.Append("<article class='connected-message' style='margin-top:12px;overflow-wrap:anywhere'><div style='flex-wrap:wrap'><strong>" +
+          label + (conversation == "" ? "" : " · " + H(conversation)) + "</strong><time>" +
+          H(DisplayUtc(Value(row, "created_at_utc"))) + "</time></div>");
+        if (preview != "") html.Append("<p>" + H(preview) + "</p>");
+        if (state == "conflict") {
+          string code = Value(row, "error_code");
+          string hint = code.StartsWith("file_") || code == "queued_file_unavailable"
+            ? T("Resolve the attached file first, then retry the message.", "Vérifiez le fichier joint avant de réessayer le message.")
+            : T("The server declined this item. Check access or retry after correcting the issue.", "Le serveur a refusé cet élément. Vérifiez vos accès ou réessayez après correction.");
+          html.Append("<p><strong>" + T("Needs review", "À vérifier") + "</strong> · " + hint + "</p><div class='actions' style='justify-content:flex-start'>" +
+            QueueButton("retry", T("Retry", "Réessayer"), Value(row, "long_id"), page) +
+            QueueButton("discard", T("Discard", "Supprimer"), Value(row, "long_id"), page) + "</div>");
+        } else {
+          html.Append("<p>" + (state == "uploaded" ? T("Uploaded, awaiting message delivery", "Fichier envoyé, message en attente")
+            : state == "uploading" ? T("Uploading", "Envoi en cours") : T("Pending", "En attente")) + "</p>");
+          if (state == "uploaded") html.Append(QueueButton("discard", T("Discard unused file", "Supprimer le fichier inutilisé"), Value(row, "long_id"), page, "uploaded"));
+        }
+        html.Append("</article>");
+      }
+      if (total > size) {
+        html.Append("<div class='actions'>");
+        if (page > 0) html.Append(QueueButton("review", T("Previous", "Précédent"), "", page - 1));
+        if ((page + 1) * size < total) html.Append(QueueButton("review", T("Next", "Suivant"), "", page + 1));
+        html.Append("</div>");
+      }
+      return html.ToString();
+    }
+
     internal string Render(string selectedConversation) {
+      lock (localGate) return RenderCurrent(selectedConversation);
+    }
+
+    private string RenderCurrent(string selectedConversation) {
       Dictionary<string, object> status = Status();
       bool connected = Convert.ToBoolean(status["connected"], CultureInfo.InvariantCulture);
       string state = Convert.ToString(status["state"], CultureInfo.InvariantCulture);
@@ -750,7 +951,7 @@ namespace RacinageFreeDesktop {
       StringBuilder conversations = new StringBuilder();
       List<Dictionary<string, string> > conversationRows;
       using (SqliteDb db = Open()) {
-        conversationRows = db.Query(
+        conversationRows = !connected || state != "connected" ? new List<Dictionary<string, string> >() : db.Query(
           "SELECT * FROM connected_conversations WHERE archived=0 " +
           "ORDER BY unread_count>0 DESC,updated_at_utc DESC");
       }
@@ -811,13 +1012,11 @@ namespace RacinageFreeDesktop {
           "<p class='empty'>Connect and sync an account to view messages.</p>");
       }
 
-      StringBuilder conflicts = new StringBuilder();
-      using (SqliteDb db = Open()) {
-        foreach (Dictionary<string, string> row in db.Query(
-          "SELECT * FROM connected_outbox WHERE status='conflict' ORDER BY id DESC")) {
-          conflicts.Append(
-            "<li><strong>" + H(Value(row, "item_kind")) + "</strong> - " +
-            H(Value(row, "error_code")) + "</li>");
+      string center = "";
+      if (connected && state == "connected") {
+        using (SqliteDb db = Open()) {
+          center = "<section data-sync-center class='panel' style='margin-bottom:16px'>" +
+            QueuePanel(db, 0) + "</section>";
         }
       }
       string controls;
@@ -837,8 +1036,8 @@ namespace RacinageFreeDesktop {
       } else {
         controls =
           "<div class='actions'><button class='button ghost' type='button' " +
-          "data-connected-action='sync'>Sync now</button><button class='button ghost' " +
-          "type='button' data-connected-action='disconnect'>Disconnect</button></div>";
+          "style='min-height:44px' data-connected-action='sync'>" + T("Sync now", "Synchroniser") + "</button><button class='button ghost' " +
+          "style='min-height:44px' type='button' data-connected-action='disconnect'>" + T("Disconnect", "Déconnecter") + "</button></div>";
       }
       string composer = selectedConversation == ""
         ? ""
@@ -850,17 +1049,15 @@ namespace RacinageFreeDesktop {
           "<button class='button' type='submit'>Queue message</button></form>";
 
       return
-        "<section class='manage-head'><p class='kicker'>Connected account</p>" +
-        "<h1>Messages</h1><p>Hosted authentication stays in your browser. " +
-        "Cached history and the offline outbox are encrypted for this Windows user.</p>" +
+        "<section class='manage-head' data-connected-context='" + H(contextKey) + "'><p class='kicker'>" +
+        T("Connected account", "Compte connecté") + "</p><h1>Messages</h1><p>" +
+        T("Only connected messages and files sync. Family records stay on this device.",
+          "Seuls les messages et fichiers du compte connecté sont synchronisés. Les données familiales restent sur cet appareil.") + "</p>" +
         "</section><section class='connected-status panel'><div><h2>" +
-        H(state.Replace('_', ' ')) + "</h2><p data-connected-feedback>" +
+        H(state == "connected" ? T("Connected", "Connecté") : state.Replace('_', ' ')) + "</h2><p role='status' data-connected-feedback>" +
         H(Convert.ToString(status["last_error"], CultureInfo.InvariantCulture)) +
         "</p></div><div>" + controls + "</div></section>" +
-        (conflicts.Length == 0
-          ? ""
-          : "<section class='error'><strong>Reconnect conflicts</strong><ul>" +
-            conflicts + "</ul></section>") +
+        center +
         "<section class='connected-layout'><aside class='panel'>" +
         conversations + "</aside><div class='panel connected-thread'><div>" +
         messages + "</div>" + composer + "</div></section>";
@@ -868,36 +1065,46 @@ namespace RacinageFreeDesktop {
 
     internal string Script(string csrfToken) {
       return
+        "(function(){var revision=0,queuedFiles=new WeakMap();" +
+        "document.addEventListener('input',function(e){var form=e.target.closest&&e.target.closest('[data-connected-composer]');if(form)delete form.dataset.requestId;});" +
         "document.addEventListener('click',async function(e){" +
         "var b=e.target.closest&&e.target.closest('[data-connected-action]');if(!b)return;" +
-        "b.disabled=true;var f=document.querySelector('[data-connected-feedback]');" +
+        "var root=document.querySelector('[data-connected-context]'),panel=document.querySelector('[data-sync-center]');" +
+        "if(!root||root.dataset.busy)return;var action=b.dataset.connectedAction;" +
+        "if(action==='discard'&&!confirm('" + Js(T("Discard this local item? This cannot be undone.", "Supprimer cet élément local ? Cette action est irréversible.")) + "'))return;" +
+        "var current=++revision;root.dataset.busy='1';b.disabled=true;var f=document.querySelector('[data-connected-feedback]');" +
+        "if(f)f.textContent='" + Js(T("Working…", "Traitement…")) + "';" +
         "try{var r=await fetch('/connected-messaging-api',{method:'POST'," +
         "headers:{'Content-Type':'application/json','X-Racinage-CSRF':'" +
-        Js(csrfToken) + "'},body:JSON.stringify({action:b.dataset.connectedAction})});" +
-        "var j=await r.json();if(!r.ok||!j.ok)throw new Error(j.message||'Action failed.');" +
+        Js(csrfToken) + "'},body:JSON.stringify({action:action,context:root.dataset.connectedContext,item:b.dataset.item,expected:b.dataset.expected,page:Number(b.dataset.page||0)})});" +
+        "var j=await r.json();if(!root.isConnected||current!==revision)return;if(!r.ok||j.ok!==true)throw new Error(j.message||'Action failed.');" +
+        "if(panel&&typeof j.html==='string'){panel.innerHTML=j.html;if(!b.isConnected)panel.querySelector('button')?.focus();" +
+        "f.textContent=j.message||'';if(action==='sync'||action==='retry')setTimeout(function(){if(current===revision&&panel.isConnected)panel.querySelector('[data-connected-action=review]')?.click();},2500);return;}" +
         "if(f)f.textContent=j.message||'';if(j.verification_url)" +
         "window.location.href=j.verification_url;setTimeout(function(){location.reload();},500);" +
-        "}catch(x){if(f)f.textContent=x.message;}finally{b.disabled=false;}});" +
+        "}catch(x){if(f&&root.isConnected)f.textContent=x.message;}finally{delete root.dataset.busy;b.disabled=false;}});" +
         "document.addEventListener('submit',async function(e){" +
         "var form=e.target.closest&&e.target.closest('[data-connected-composer]');" +
-        "if(!form)return;e.preventDefault();var button=form.querySelector('button');" +
+        "if(!form)return;e.preventDefault();var root=document.querySelector('[data-connected-context]');if(!root||root.dataset.busy)return;" +
+        "root.dataset.busy='1';form.inert=true;var current=++revision,button=form.querySelector('button');" +
         "var feedback=document.querySelector('[data-connected-feedback]');button.disabled=true;" +
         "try{var ids=[],files=form.elements.files.files;if(files.length>4)" +
         "throw new Error('A message can include four files.');" +
-        "for(var i=0;i<files.length;i++){var file=files[i],u=await fetch(" +
+        "if(!form.dataset.requestId)form.dataset.requestId=crypto.randomUUID();" +
+        "for(var i=0;i<files.length;i++){var file=files[i];if(queuedFiles.has(file)){ids.push(queuedFiles.get(file));continue;}var u=await fetch(" +
         "'/connected-messaging-upload?conversation_id='+encodeURIComponent(" +
         "form.elements.conversation_id.value),{method:'POST',headers:{" +
-        "'X-Racinage-CSRF':'" + Js(csrfToken) + "','X-File-Name':encodeURIComponent(file.name)," +
+        "'X-Racinage-CSRF':'" + Js(csrfToken) + "','X-Racinage-Context':root.dataset.connectedContext,'X-File-Name':encodeURIComponent(file.name)," +
         "'Content-Type':file.type||'application/octet-stream'},body:file}),uj=await u.json();" +
         "if(!u.ok||!uj.ok)throw new Error(uj.message||'File could not be queued.');" +
-        "ids.push(uj.file_queue_id);}var r=await fetch('/connected-messaging-api',{" +
+        "queuedFiles.set(file,uj.file_queue_id);ids.push(uj.file_queue_id);}var r=await fetch('/connected-messaging-api',{" +
         "method:'POST',headers:{'Content-Type':'application/json','X-Racinage-CSRF':'" +
         Js(csrfToken) + "'},body:JSON.stringify({action:'queue_message'," +
-        "conversation_id:form.elements.conversation_id.value,body:form.elements.body.value," +
+        "context:root.dataset.connectedContext,request_id:form.dataset.requestId,conversation_id:form.elements.conversation_id.value,body:form.elements.body.value," +
         "file_queue_ids:ids})}),j=await r.json();if(!r.ok||!j.ok)" +
-        "throw new Error(j.message||'Message could not be queued.');form.reset();" +
-        "if(feedback)feedback.textContent=j.message;setTimeout(function(){location.reload();},500);" +
-        "}catch(x){if(feedback)feedback.textContent=x.message;}finally{button.disabled=false;}});";
+        "throw new Error(j.message||'Message could not be queued.');if(!form.isConnected||current!==revision)return;form.reset();" +
+        "delete form.dataset.requestId;if(feedback)feedback.textContent=j.message;var panel=document.querySelector('[data-sync-center]');if(panel&&j.html)panel.innerHTML=j.html;" +
+        "}catch(x){if(feedback&&form.isConnected)feedback.textContent=x.message;}finally{delete root.dataset.busy;form.inert=false;button.disabled=false;}});})();";
     }
 
     private string AttachmentSummary(Dictionary<string, string> row) {
@@ -921,7 +1128,8 @@ namespace RacinageFreeDesktop {
       if (longId == "") throw new InvalidDataException("Choose a conversation.");
       using (SqliteDb db = Open()) {
         if (db.QueryOne(
-          "SELECT long_id FROM connected_conversations WHERE long_id=? LIMIT 1",
+          "SELECT long_id FROM connected_conversations WHERE long_id=? AND EXISTS " +
+          "(SELECT 1 FROM connected_account WHERE id=1 AND state='connected' AND user_id<>'') LIMIT 1",
           longId) == null) {
           throw new InvalidDataException("The cached conversation is unavailable.");
         }
@@ -929,6 +1137,10 @@ namespace RacinageFreeDesktop {
     }
 
     private string EnsureAccessToken() {
+      lock (accountGate) return CurrentAccessToken();
+    }
+
+    private string CurrentAccessToken() {
       Dictionary<string, string> state;
       using (SqliteDb db = Open()) {
         state = db.QueryOne("SELECT * FROM connected_account WHERE id=1");
@@ -950,8 +1162,12 @@ namespace RacinageFreeDesktop {
         "",
         "");
       if (result.Status != 200 && result.Status != 201) {
-        DeleteToken("connected-access.token");
-        DeleteToken("connected-refresh.token");
+        if (result.Status == 401 || result.Status == 403) {
+          contextKey = RandomToken(18);
+          using (SqliteDb db = Open()) db.Exec("UPDATE connected_account SET state='disconnected' WHERE id=1");
+          DeleteToken("connected-access.token");
+          DeleteToken("connected-refresh.token");
+        }
         throw ApiException(result);
       }
       SaveTokenPair(Parse(result.Body));
@@ -1138,7 +1354,7 @@ namespace RacinageFreeDesktop {
       if (errorCode.Length > 120) errorCode = errorCode.Substring(0, 120);
       db.Execute(
         "UPDATE connected_outbox SET status='conflict',error_code=?,updated_at_utc=? " +
-        "WHERE id=?",
+        "WHERE id=? AND status IN('queued','uploading') AND id IN (SELECT id FROM connected_active_outbox)",
         errorCode,
         Now(),
         ToLong(Value(row, "id")));

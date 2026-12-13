@@ -2,17 +2,25 @@
 
 Racinage Free is the open-source Windows portable edition of Racinage for the Lite Free plan. It runs locally on one Windows device and stores family data under `%LOCALAPPDATA%\Racinage Free`. The optional Plugins tab connects only to the signed public Racinage plugin catalog and hosted purchase pages; it does not connect the local family database to the hosted Racinage database.
 
-The source tree is now `v0.18.0`. It adds an offline family tree ported from hosted Racinage, and includes an optional local AI assistant for Ollama, LM Studio, and custom OpenAI-compatible loopback servers, plus opt-in connected messaging for a hosted Racinage account. `v0.18.0` is published on GitHub as an unsigned executable, so Windows SmartScreen may warn about an unknown publisher until trusted Windows signing is configured.
+The source tree is now `v0.19.0`. It adds a sync center for opt-in connected messaging. The latest published download is still `v0.18.0`, an unsigned executable that may trigger a Windows SmartScreen warning.
 
 ![Finance Manager running fully offline in Racinage Free](docs/images/racinage-free-finance-manager.png)
 
 ![NameGen helping parents discover names offline](docs/images/racinage-free-namegen.png)
 
-![Connected hosted messaging with an encrypted local cache and offline outbox](docs/images/racinage-free-connected-messages.jpg)
+![Sync center with one queued message and one message to review](docs/images/racinage-free-connected-messages.jpg)
 
 ![The offline family tree with birth positions and an external partner branch](docs/images/racinage-free-family-tree.jpg)
 
 ![Manage Persons: search the local family and open each person or show them on the tree](docs/images/racinage-free-manage-persons.jpg)
+
+## Messages > Sync center
+
+Connect your hosted account in Messages. The sync center lists pending messages and attachments on this device, with items needing review first. Use **Sync now** to resume sending, or **Refresh** to check progress without losing what you are typing. A message stays queued until the hosted service confirms delivery.
+
+For each conflict, **Retry** reuses the original request. **Discard** removes just that local copy after confirmation. Resolve any attachment errors before retrying the message. Files still needed by a pending message cannot be discarded as unused.
+
+The queue follows the connected account. Disconnecting keeps unsent items encrypted for that account. Older items with no known account are retained locally and never sent automatically. Family records and the local change history stay on this device.
 
 ## Download
 
@@ -63,7 +71,13 @@ powershell -ExecutionPolicy Bypass -File desktop\RacinageFree\build\build-racina
 Output:
 
 ```text
-desktop\RacinageFree\dist\development\RacinageFree-v0.18.0-dev.exe
+desktop\RacinageFree\dist\development\RacinageFree-v0.19.0-dev.exe
+```
+
+Run the sync checks after the development build. They use an isolated SQLite database with encrypted sample data and simulated server receipts. Node.js checks the generated script syntax.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\RacinageFree\tests\run-connected-sync-checks.ps1
 ```
 
 Tree checks (golden markup against the hosted PHP renderer, the local tree endpoints, the SQLite migration and a 600-person tree):

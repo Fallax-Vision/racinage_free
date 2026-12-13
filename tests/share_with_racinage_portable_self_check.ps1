@@ -46,10 +46,11 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) ('racinage-share-self-check-' + [Gu
 New-Item -ItemType Directory -Path $temp | Out-Null
 try {
   $output = Join-Path $temp 'ShareCoreSelfCheck.exe'
+  $treeSources = 'FamilyTree.cs','FamilyTreeApi.cs','FamilyTreePage.cs' | ForEach-Object { Join-Path $desktop "native-host\$_" }
   & $csc /nologo /target:exe /platform:x64 /main:ShareCoreSelfCheck /out:$output `
     /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Security.dll `
     /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
-    /reference:$core /reference:$forms $program $share $floaty (Join-Path $desktop 'native-host\AiCompanion.cs') (Join-Path $desktop 'native-host\ConnectedMessaging.cs') (Join-Path $PSScriptRoot 'ShareCoreSelfCheck.cs')
+    /reference:$core /reference:$forms $program $share $floaty @treeSources (Join-Path $desktop 'native-host\AiCompanion.cs') (Join-Path $desktop 'native-host\ConnectedMessaging.cs') (Join-Path $PSScriptRoot 'ShareCoreSelfCheck.cs')
   if ($LASTEXITCODE -ne 0) { throw 'The portable Share Core sources did not compile.' }
   Copy-Item -LiteralPath $core -Destination $temp
   Copy-Item -LiteralPath $forms -Destination $temp
